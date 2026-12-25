@@ -17,6 +17,9 @@ import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.telephony.SmsManager
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -56,7 +59,7 @@ data class PendingCall(
     var called: Boolean = false
 )
 object PendingCallHolder {
-    var current by androidx.compose.runtime.mutableStateOf<PendingCall?>(null)
+    var current by mutableStateOf<PendingCall?>(null)
 }
 
 object CommandEngine {
