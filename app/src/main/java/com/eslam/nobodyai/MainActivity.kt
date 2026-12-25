@@ -3,7 +3,10 @@ package com.eslam.nobodyai
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -79,6 +82,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.util.Locale
@@ -253,6 +258,65 @@ class MainActivity : ComponentActivity(), AssistantUi {
         listening = false; level = 0f; status = "وقفت الاستماع."
     }
 
+
+    /** تشغيل الرسالة بصوت عالٍ على السبيكر أثناء المكالمة (أندرويد يمنع حقن الصوت في المكالمة). */
+    fun sayOnSpeaker(text: String) {
+        try {
+            val am = getSystemService(AUDIO_SERVICE) as AudioManager
+            if (Build.VERSION.SDK_INT >= 31) {
+                val speaker = am.availableCommunicationDevices
+                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                if (speaker != null) am.setCommunicationDevice(speaker)
+            } else {
+                @Suppress("DEPRECATION") am.isSpeakerphoneOn = true
+            }
+            am.setStreamVolume(
+                AudioManager.STREAM_VOICE_CALL,
+                am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL), 0
+            )
+            am.setStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), 0
+            )
+        } catch (_: Exception) {}
+        reply = text
+        if (ttsReady) {
+            val params = Bundle()
+            params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+            params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "callmsg")
+        } else {
+            reply = "الصوت العربي مش جاهز على الجهاز. الرسالة: $text"
+        }
+    }
+
+    /** بديل: رسالة صوتية ملف يتبعت واتساب (واتساب يمنع الإرسال التلقائي، تختار وتدوس إرسال). */
+    fun shareVoiceMessage(text: String) {
+        if (!ttsReady) { say("الصوت العربي مش جاهز على الجهاز ده."); return }
+        val dir = File(cacheDir, "updates").apply { mkdirs() }
+        val file = File(dir, "nobody-voice.wav")
+        val r = tts?.synthesizeToFile(text, null, file, "voicefile")
+        if (r != TextToSpeech.SUCCESS) { say("مش قادر أعمل ملف الصوت دلوقتي."); return }
+        handler.postDelayed({
+            if (!file.exists() || file.length() < 1000) {
+                say("ملف الصوت لسه بيجهز، جرب تاني بعد ثواني."); return@postDelayed
+            }
+            val uri = FileProvider.getUriForFile(this, "com.eslam.nobodyai.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "audio/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (packageManager.getLaunchIntentForPackage("com.whatsapp") != null) {
+                    setPackage("com.whatsapp")
+                }
+            }
+            try {
+                startActivity(Intent.createChooser(intent, "ابعت الرسالة الصوتية"))
+                say("جهزت الرسالة الصوتية، اختار الشخص في واتساب ودوس إرسال.")
+            } catch (e: Exception) { say("مش قادر أفتح المشاركة: ${e.message}") }
+        }, 1800)
+    }
+
     fun checkUpdate(silent: Boolean) {
         if (!silent) updateMsg = "بدور على تحديث…"
         Thread {
@@ -362,6 +426,39 @@ class MainActivity : ComponentActivity(), AssistantUi {
                 modifier = Modifier.fillMaxWidth().border(1.dp, NeonGreen.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
             ) {
                 Text(reply, color = Color.White, fontSize = 16.sp, modifier = Modifier.padding(14.dp))
+            }
+
+            // كارت المكالمة بالنيابة
+            PendingCallHolder.current?.let { pc ->
+                val hit = pc.contacts.getOrNull(pc.index)
+                Spacer(Modifier.height(12.dp))
+                SectionCard("مكالمة بالنيابة (${pc.index + 1} من ${pc.contacts.size})") {
+                    Text("هكلم: ${hit?.name ?: ""} (${hit?.number ?: ""})", color = Color.White, fontSize = 15.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text("الرسالة اللي هقولها على السبيكر:", color = NeonCyan, fontSize = 13.sp)
+                    Text(pc.message, color = Color.White, fontSize = 15.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "أندرويد بيمنع حقن صوتي جوه المكالمة، فبشغّله على السبيكر والمايك بيلقطه. متكتمش المايك وخلي التليفون قريب.",
+                        color = NeonCyan, fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    NeonButton("اتصال الآن بـ ${hit?.name ?: ""}") {
+                        CommandEngine.dialPending(this@MainActivity, this@MainActivity)
+                    }
+                    NeonButton("الطرف رد، شغّل الرسالة على السبيكر") { sayOnSpeaker(pc.message) }
+                    NeonButton("ابعتها بدل كده رسالة صوتية واتساب") { shareVoiceMessage(pc.message) }
+                    if (pc.index + 1 < pc.contacts.size) {
+                        NeonButton("خلصت، اللي بعده: ${pc.contacts[pc.index + 1].name}") {
+                            pc.index += 1; pc.called = false
+                            PendingCallHolder.current = pc.copy()
+                            say("جاهز أكلم ${pc.contacts[pc.index].name}. دوس اتصال الآن.")
+                        }
+                    }
+                    NeonButton("إلغاء المكالمة بالنيابة") {
+                        PendingCallHolder.current = null; say("لغيت المكالمة بالنيابة.")
+                    }
+                }
             }
             Spacer(Modifier.height(14.dp))
 
@@ -537,6 +634,7 @@ class MainActivity : ComponentActivity(), AssistantUi {
             SectionCard("إيه اللي أندرويد بيمنعه (بصراحة)") {
                 Text(
                     "• الواي فاي والبلوتوث: أندرويد 10+ بيمنع التبديل المباشر، فبفتح لك اللوحة تبدّل منها.\n" +
+                        "• المكالمة بالنيابة: أندرويد بيمنع حقن صوت TTS جوه مكالمة عادية، فبتصل وبشغّل الرسالة على السبيكر بعد الرد والمايك بيلقطها، أو أبعتها رسالة صوتية واتساب.\n" +
                         "• واتساب: بيمنع الإرسال التلقائي الكامل من بره، فبفتح المحادثة والرسالة جاهزة وانت تدوس إرسال. الرد من الإشعار بيتبعت مباشرة لو الإشعار فيه رد سريع.\n" +
                         "• التعرف على الصوت: على أغلب الأجهزة بيتم بخدمة جوجل وممكن يحتاج نت؛ تنفيذ الأوامر نفسه محلي من غير نت ولا سيرفرات.\n" +
                         "• الاستماع المستمر: النظام ممكن يوقفه لتوفير البطارية.\n" +

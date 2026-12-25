@@ -48,6 +48,17 @@ fun normalizeAr(s: String): String {
 
 data class ContactHit(val name: String, val number: String)
 
+/** مكالمة بالنيابة: اتصال حقيقي + رسالة صوتية على السبيكر بعد الرد. */
+data class PendingCall(
+    val contacts: List<ContactHit>,
+    val message: String,
+    var index: Int = 0,
+    var called: Boolean = false
+)
+object PendingCallHolder {
+    var current by androidx.compose.runtime.mutableStateOf<PendingCall?>(null)
+}
+
 object CommandEngine {
 
     private val knownApps: Map<String, List<String>> = mapOf(
@@ -97,7 +108,7 @@ object CommandEngine {
 
         // مساعدة
         if (t.contains("مساعده") || t.contains("بتعمل ايه") || t.contains("اوامر")) {
-            ui.say("تقدر تقول: افتح واتساب، اتصل بفلان، ابعت واتساب لفلان قول كذا، اقرا الاشعارات، رد على اخر اشعار قول كذا، علي الصوت، وطي الصوت، شغل الكشاف، الساعه كام، البطاريه كام، ارجع، روح للهوم، دوس على كذا، حط منبه الساعه سبعه الصبح.")
+            ui.say("تقدر تقول: افتح واتساب، اتصل بفلان، اتصل بفلان وقوله كذا وأنا أكلمه بالنيابة على السبيكر بعد ما يرد، ابعت واتساب لفلان قول كذا، اقرا الاشعارات، رد على اخر اشعار قول كذا، علي الصوت، وطي الصوت، شغل الكشاف، الساعه كام، البطاريه كام، ارجع، روح للهوم، دوس على كذا، حط منبه الساعه سبعه الصبح.")
             return
         }
 
@@ -223,6 +234,14 @@ object CommandEngine {
             return
         }
 
+        // اتصال بالنيابة: اتصل بفلان (وفلان) وقوله/قولهم كذا
+        if ((t.startsWith("اتصل") || t.startsWith("كلم")) &&
+            (t.contains(" وقول") || t.contains(" وقوله") || t.contains(" وقولهم") ||
+             t.contains(" وبلغه") || t.contains(" وبلغهم") || t.contains(" وقول له"))
+        ) {
+            handleCallWithMessage(ctx, raw, t, ui); return
+        }
+
         // إرسال واتساب / رسالة
         if (t.startsWith("ابعت") || t.startsWith("ابعث") || t.startsWith("ارسل")) {
             handleSend(ctx, raw, t, ui); return
@@ -345,6 +364,66 @@ object CommandEngine {
             }
         }
         return exact ?: partial
+    }
+
+
+    private fun handleCallWithMessage(ctx: Context, raw: String, t: String, ui: AssistantUi) {
+        val msg = extractAfterSay(raw)
+            ?: raw.substringAfter("بلغه").substringAfter("بلغهم").trim().ifBlank { null }
+        if (msg.isNullOrBlank()) {
+            ui.say("قول: اتصل بفلان وقوله وبعدها الرسالة اللي عايزني أقولها له.")
+            return
+        }
+        // أسماء المخاطبين: بين اتصل/كلم وكلمة وقول/وبلغ
+        var namesPart = t
+        for (m in listOf(" وقوله", " وقولهم", " وقول له", " وقول", " وبلغهم", " وبلغه")) {
+            val i = namesPart.indexOf(m)
+            if (i >= 0) { namesPart = namesPart.substring(0, i); break }
+        }
+        namesPart = namesPart.removePrefix("اتصل").removePrefix("كلم").trim()
+        namesPart = namesPart.removePrefix("ب").trim()
+        // فصل مخاطب أو اتنين: "احمد ومحمد" / "احمد و محمد"
+        val rawNames = namesPart.split(Regex("\\s+و\\s+|\\s+و(?=\\S)"))
+            .map { it.trim().removePrefix("ب").trim() }.filter { it.length >= 2 }
+            .take(2)
+        if (rawNames.isEmpty()) { ui.say("اتصل بمين؟ قول اسم الشخص من جهات الاتصال."); return }
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS)
+            != PackageManager.PERMISSION_GRANTED
+        ) { ui.say("محتاج إذن جهات الاتصال الأول من زرار الأذونات."); return }
+        val hits = mutableListOf<ContactHit>()
+        for (n in rawNames) {
+            val hit = findContact(ctx, n)
+            if (hit == null) { ui.say("مش لاقي «$n» في جهات الاتصال."); return }
+            hits.add(hit)
+        }
+        val who = hits.joinToString(" وبعدين ") { it.name }
+        val spoken = "أهلًا، أنا NOBODY AI، بكلمك بالنيابة عن بشمهندس إسلام أحمد. هو بيطلب منك: $msg"
+        ui.confirm(
+            "مكالمة بالنيابة",
+            "هتصل بـ $who، ولما يرد تدوس «الطرف رد، شغّل الرسالة» فأقول بصوتي على السبيكر:\n«$spoken»\n\nبصراحة: أندرويد بيمنع حقن صوتي جوه المكالمة مباشرة، فالصوت بيطلع على السبيكر والمايك بيلقطه. خلي التليفون قريب ومتكتمش المايك."
+        ) {
+            PendingCallHolder.current = PendingCall(hits, spoken)
+            ui.say("جهزت المكالمة بالنيابة. دوس «اتصال الآن» من الكارت اللي ظهر، ولما يرد دوس «الطرف رد، شغّل الرسالة».")
+        }
+    }
+
+    fun dialPending(ctx: Context, ui: AssistantUi) {
+        val pc = PendingCallHolder.current ?: return
+        val hit = pc.contacts.getOrNull(pc.index) ?: return
+        val canCall = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+        val intent = if (canCall) Intent(Intent.ACTION_CALL, Uri.parse("tel:${hit.number}"))
+        else Intent(Intent.ACTION_DIAL, Uri.parse("tel:${hit.number}"))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            ctx.startActivity(intent)
+            pc.called = true
+            PendingCallHolder.current = pc.copy()
+            ui.say(
+                if (canCall) "بتصل بـ ${hit.name}. أول ما يرد، ارجع للتطبيق ودوس «الطرف رد، شغّل الرسالة»."
+                else "فتحت رقم ${hit.name}، دوس اتصال، ولما يرد ارجع ودوس «الطرف رد، شغّل الرسالة»."
+            )
+        } catch (e: Exception) { ui.say("مش قادر أتصل: ${e.message}") }
     }
 
     private fun handleCall(ctx: Context, raw: String, t: String, ui: AssistantUi) {
