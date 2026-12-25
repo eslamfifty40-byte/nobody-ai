@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity(), AssistantUi {
 
     override fun onResume() { super.onResume(); refreshTick++ }
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         recognizer?.destroy(); recognizer = null
         tts?.stop(); tts?.shutdown(); tts = null
         super.onDestroy()
@@ -186,8 +187,27 @@ class MainActivity : ComponentActivity(), AssistantUi {
 
     fun runCommand(text: String) {
         transcript = text
-        status = "بنفذ…"
-        CommandEngine.execute(this, text, this)
+        status = "بنفذ: $text"
+        try {
+            CommandEngine.execute(this, text, this)
+        } catch (e: Exception) {
+            // ممنوع الصمت: أي عطل في التنفيذ يظهر للمستخدم بدل ما الأمر يعدّي وخلاص
+            say("سمعت «$text» بس حصل عطل وأنا بنفذ: ${e.message ?: "خطأ غير معروف"}. جرب تاني أو اكتب الأمر في الخانة.")
+        }
+    }
+
+    // آخر كلام اتسمع جزئيًا في جلسة الاستماع الحالية، وعلامة إن الجلسة اتنفذت
+    // عشان الأمر ميتنفذش مرتين ولا يضيع لو النتيجة النهائية مجتش.
+    private var lastPartial = ""
+    private var sessionExecuted = false
+    private var sessionId = 0
+
+    /** تنفيذ الكلام المسموع مرة واحدة بس في الجلسة، سواء جاي من نتيجة نهائية أو جزئية. */
+    private fun executeHeard(text: String) {
+        if (sessionExecuted || text.isBlank()) return
+        sessionExecuted = true
+        listening = false; level = 0f
+        runCommand(text)
     }
 
     private var listenRetries = 0
@@ -198,6 +218,10 @@ class MainActivity : ComponentActivity(), AssistantUi {
     }
 
     private fun beginListening() {
+        if (listening) return
+        sessionId++
+        sessionExecuted = false
+        lastPartial = ""
         if (continuous) {
             // وقف خدمة الخلفية مؤقتًا عشان المايك ميبقاش مستخدم مرتين
             stopService(Intent(this, ContinuousVoiceService::class.java))
@@ -225,9 +249,34 @@ class MainActivity : ComponentActivity(), AssistantUi {
                     override fun onBeginningOfSpeech() { status = "بسمعك…" }
                     override fun onRmsChanged(rmsdB: Float) { level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f) }
                     override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() { status = "بفهم الأمر…" }
+                    override fun onEndOfSpeech() {
+                        status = "بفهم الأمر…"
+                        // حارس: على ColorOS ممكن الكلام يظهر جزئيًا وبعدين لا نتيجة
+                        // نهائية ولا خطأ يوصل، فيعدّي الأمر من غير تنفيذ. لو عدى
+                        // وقت ومفيش نتيجة، نفّذ آخر كلام مسموع بدل ما يضيع.
+                        val sid = sessionId
+                        handler.postDelayed({
+                            if (sid == sessionId && !sessionExecuted && listening) {
+                                if (lastPartial.isNotBlank()) executeHeard(lastPartial)
+                                else {
+                                    listening = false; level = 0f
+                                    status = "ماسمعتش أمر واضح، دوس المايك وقول تاني."
+                                }
+                            }
+                        }, 2500)
+                    }
                     override fun onError(error: Int) {
+                        if (sessionExecuted) return
+                        // السبب الرئيسي لضياع الأوامر: التعرف بيرجع كلام جزئي
+                        // معروض على الشاشة وبعدين ERROR_NO_MATCH بدل نتيجة نهائية.
+                        // الكلام المسموع لازم يتنفذ أو ياخد رد واضح، مش يترمي.
+                        if (lastPartial.isNotBlank()) { executeHeard(lastPartial); return }
                         listening = false; level = 0f
+                        if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                            error == SpeechRecognizer.ERROR_CLIENT) {
+                            // الـrecognizer علّق: دمّره عشان المحاولة الجاية تعمل واحد جديد
+                            recognizer?.destroy(); recognizer = null
+                        }
                         val retryable = error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
                             error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
@@ -249,22 +298,28 @@ class MainActivity : ComponentActivity(), AssistantUi {
                         }
                     }
                     override fun onResults(results: Bundle?) {
-                        listening = false; level = 0f
+                        if (sessionExecuted) return
                         val options = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.filter { it.isNotBlank() }.orEmpty()
                         if (options.isEmpty()) {
+                            // نتيجة نهائية فاضية بس فيه كلام مسموع جزئيًا: نفّذه
+                            if (lastPartial.isNotBlank()) { executeHeard(lastPartial); return }
+                            listening = false; level = 0f
                             transcript = ""; status = "ماسمعتش أمر واضح، دوس المايك وقول تاني."
                             return
                         }
                         // أحسن احتمال مفهوم كأمر، مش أول نتيجة وخلاص
                         val best = options.maxByOrNull { CommandEngine.score(it) } ?: options.first()
-                        runCommand(best)
+                        executeHeard(best)
                     }
                     override fun onPartialResults(partialResults: Bundle?) {
-                        val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                            ?.firstOrNull().orEmpty()
-                        if (text.isNotBlank()) transcript = text
+                        val options = partialResults
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.filter { it.isNotBlank() }.orEmpty()
+                        val text = options.maxByOrNull { CommandEngine.score(it) }
+                            ?: options.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) { lastPartial = text; transcript = text }
                     }
                     override fun onEvent(eventType: Int, params: Bundle?) {}
                 })
@@ -274,7 +329,6 @@ class MainActivity : ComponentActivity(), AssistantUi {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-EG")
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
@@ -285,7 +339,8 @@ class MainActivity : ComponentActivity(), AssistantUi {
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
         }
         try {
-            recognizer?.cancel()
+            // ممنوع cancel() قبل startListening() على طول: الإلغاء غير متزامن
+            // وممكن يلغي الجلسة الجديدة نفسها فيعدّي الكلام من غير تنفيذ.
             listening = true
             status = "بسمعك… قول أمرك."
             recognizer?.startListening(intent)
@@ -297,6 +352,8 @@ class MainActivity : ComponentActivity(), AssistantUi {
 
     fun stopListening() {
         recognizer?.cancel()
+        // لو قال أمر وبعدين داس إيقاف، نفّذ اللي اتسمع بدل ما يضيع
+        if (!sessionExecuted && lastPartial.isNotBlank()) { executeHeard(lastPartial); return }
         listening = false; level = 0f; status = "وقفت الاستماع."
     }
 

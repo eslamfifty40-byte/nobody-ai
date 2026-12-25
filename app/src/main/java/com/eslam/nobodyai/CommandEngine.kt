@@ -217,7 +217,45 @@ object CommandEngine {
         return s
     }
 
+    /** تنفيذ آمن: أي استثناء يتحول لرد واضح، ممنوع الأمر يعدّي في صمت. */
     fun execute(ctx: Context, rawOriginal: String, ui: AssistantUi) {
+        try {
+            executeInternal(ctx, rawOriginal, ui)
+        } catch (e: Exception) {
+            ui.say("سمعت «${rawOriginal.trim()}» بس حصل عطل وأنا بنفذ: ${e.message ?: "خطأ غير معروف"}. جرب تاني.")
+        }
+    }
+
+    /**
+     * تصنيف الأمر من غير تنفيذ (نفس ترتيب execute للأوامر الأساسية) —
+     * عشان اختبارات الـparser المحلية تتأكد إن كل أمر مسموع بيتصنف صح.
+     */
+    fun classify(rawOriginal: String): String {
+        val t = preprocessAr(normalizeAr(rawOriginal.trim()))
+        if (t.isBlank()) return "empty"
+        if (t.contains("مساعده")) return "help"
+        if (t.contains("الساعه كام") || t == "الساعه" || t.contains("كام الساعه")) return "time"
+        if (t.contains("البطاريه") || t.contains("بطاريه")) return "battery"
+        if (t.contains("علي الصوت") || t.contains("زود الصوت") || t == "علي") return "volume_up"
+        if (t.contains("وطي الصوت") || t.contains("قلل الصوت") || t == "وطي") return "volume_down"
+        val torchWords = listOf("الكشاف", "كشاف", "الفلاش", "فلاش")
+        if (torchWords.any { t.contains(it) }) {
+            return if (t.contains("اطفي") || t.contains("اقفل") || t.contains("طفي")) "torch_off" else "torch_on"
+        }
+        if (t.contains("الاشعارات") && (t.contains("اقرا") || t.contains("ايه"))) return "notifications"
+        if ((t.startsWith("اتصل") || t.startsWith("كلم")) && t.contains(" وقول")) return "call_with_message"
+        if (t.startsWith("ابعت")) return "send"
+        if (t.startsWith("اتصل") || t.startsWith("كلم")) return "call"
+        if (t.startsWith("افتح") || t.startsWith("شغل")) {
+            val name = stripAppName(t.removePrefix("افتح").removePrefix("شغل").trim())
+            val app = matchKnownApp(name)
+            return if (app != null) "open_app:${app.display}" else "open_app:$name"
+        }
+        matchKnownApp(t)?.let { return "open_app:${it.display}" }
+        return "unknown"
+    }
+
+    private fun executeInternal(ctx: Context, rawOriginal: String, ui: AssistantUi) {
         val raw = rawOriginal.trim()
         if (raw.isEmpty()) { ui.say("ماسمعتش أمر. قول تاني."); return }
         val t = preprocessAr(normalizeAr(raw))

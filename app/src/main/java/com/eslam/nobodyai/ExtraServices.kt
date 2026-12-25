@@ -98,6 +98,7 @@ class ContinuousVoiceService : Service(), AssistantUi {
     private var tts: TextToSpeech? = null
     private val handler = Handler(Looper.getMainLooper())
     @Volatile private var running = false
+    private var lastPartial = ""
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -140,18 +141,33 @@ class ContinuousVoiceService : Service(), AssistantUi {
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.filter { it.isNotBlank() }.orEmpty()
                     val best = options.maxByOrNull { CommandEngine.score(it) }
+                        ?: lastPartial.ifBlank { null }
                     if (!best.isNullOrBlank() && CommandEngine.score(best) > 0) {
                         CommandEngine.execute(this@ContinuousVoiceService, best, this@ContinuousVoiceService)
                     }
+                    lastPartial = ""
                     restartSoon()
                 }
-                override fun onError(error: Int) { restartSoon() }
+                override fun onError(error: Int) {
+                    // كلام جزئي مسموع وبعده خطأ بدل نتيجة نهائية: نفّذه، ميضيعش
+                    val heard = lastPartial
+                    lastPartial = ""
+                    if (heard.isNotBlank() && CommandEngine.score(heard) > 0) {
+                        CommandEngine.execute(this@ContinuousVoiceService, heard, this@ContinuousVoiceService)
+                    }
+                    restartSoon()
+                }
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull().orEmpty()
+                    if (text.isNotBlank()) lastPartial = text
+                }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         }
@@ -159,8 +175,7 @@ class ContinuousVoiceService : Service(), AssistantUi {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-EG")
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
         }
