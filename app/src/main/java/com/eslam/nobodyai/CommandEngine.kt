@@ -29,6 +29,7 @@ import java.util.Locale
 interface AssistantUi {
     fun say(text: String)
     fun confirm(title: String, text: String, action: () -> Unit)
+    fun stopSpeaking() {}
 }
 
 object Prefs {
@@ -41,12 +42,47 @@ object Prefs {
 
 fun normalizeAr(s: String): String {
     var t = s.lowercase(Locale.ROOT).trim()
-    t = t.replace(Regex("[ً-ٰٟ]"), "")
+    // أرقام عربية مشرقية -> إنجليزية
+    t = t.map { c -> if (c in '٠'..'٩') ('0' + (c - '٠')) else c }.joinToString("")
+    t = t.replace(Regex("[ً-ٰٟـ]"), "")
     t = t.replace('إ', 'ا').replace('أ', 'ا').replace('آ', 'ا')
         .replace('ة', 'ه').replace('ى', 'ي').replace('ؤ', 'و').replace('ئ', 'ي')
     t = t.replace(Regex("[؟?!.,،؛:\"'«»()\\[\\]]"), " ")
     t = t.replace(Regex("\\s+"), " ").trim()
     return t
+}
+
+/**
+ * تنضيف الأمر المنطوق قبل الفهم: شيل كلمات النداء والمجاملة،
+ * ووحّد صيغ الأفعال المصرية (افتحلي/شغلي/ولّع...) لصيغة واحدة.
+ */
+fun preprocessAr(t0: String): String {
+    var t = " $t0 "
+    val fillers = listOf(
+        " يا نوبادي ", " نوبادي ", " يا nobody ", " nobody ", " يا مساعد ",
+        " لو سمحت ", " من فضلك ", " بسرعه ", " حالا ", " دلوقتي ", " يلا ",
+        " ممكن ", " عايزك ", " عاوزك ", " عايز ", " عاوز "
+    )
+    for (f in fillers) t = t.replace(f, " ")
+    t = t.trim().replace(Regex("\\s+"), " ")
+    // صيغ فعل + ضمير -> الفعل الأساسي
+    val verbMap = linkedMapOf(
+        "افتحلي" to "افتح", "افتح لي" to "افتح", "افتح ليا" to "افتح",
+        "شغلي" to "شغل", "شغل لي" to "شغل", "شغل ليا" to "شغل",
+        "ولع" to "شغل", "نور" to "شغل", "اضوي" to "شغل",
+        "اقفلي" to "اقفل", "اطفيلي" to "اطفي", "طفي" to "اطفي",
+        "عليلي" to "علي", "وطيلي" to "وطي",
+        "اتصلي" to "اتصل", "كلملي" to "كلم",
+        "ابعتلي" to "ابعت", "ابعثلي" to "ابعت", "ابعث" to "ابعت", "ارسل" to "ابعت",
+        "اقرالي" to "اقرا", "اقرا لي" to "اقرا", "اقرأ" to "اقرا",
+        "خش" to "افتح", "ادخل" to "افتح", "روح" to "افتح"
+    )
+    for ((k, v) in verbMap) {
+        if (t == k || t.startsWith("$k ")) t = v + t.removePrefix(k)
+    }
+    // "افتح على/علي واتساب" و"خش علي فيسبوك"
+    t = t.replace(Regex("^(افتح|شغل) (علي|على) "), "$1 ")
+    return t.trim()
 }
 
 data class ContactHit(val name: String, val number: String)
@@ -62,52 +98,134 @@ object PendingCallHolder {
     var current by mutableStateOf<PendingCall?>(null)
 }
 
+/** حالة الكشاف الحقيقية من النظام، عشان «الكشاف» لوحدها تبدّل صح. */
+object TorchState {
+    @Volatile var isOn: Boolean = false
+    @Volatile var cameraId: String? = null
+    @Volatile private var registered = false
+    fun ensureCallback(cm: CameraManager) {
+        if (registered) return
+        registered = true
+        try {
+            cm.registerTorchCallback(object : CameraManager.TorchCallback() {
+                override fun onTorchModeChanged(id: String, enabled: Boolean) {
+                    if (cameraId == null || cameraId == id) isOn = enabled
+                }
+                override fun onTorchModeUnavailable(id: String) {
+                    if (cameraId == id) isOn = false
+                }
+            }, null)
+        } catch (_: Exception) { registered = false }
+    }
+}
+
 object CommandEngine {
 
-    private val knownApps: Map<String, List<String>> = mapOf(
-        "واتساب" to listOf("com.whatsapp", "com.whatsapp.w4b"),
-        "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
-        "فيسبوك" to listOf("com.facebook.katana"),
-        "facebook" to listOf("com.facebook.katana"),
-        "يوتيوب" to listOf("com.google.android.youtube"),
-        "youtube" to listOf("com.google.android.youtube"),
-        "تليجرام" to listOf("org.telegram.messenger", "org.telegram.messenger.web"),
-        "telegram" to listOf("org.telegram.messenger"),
-        "انستجرام" to listOf("com.instagram.android"),
-        "انستا" to listOf("com.instagram.android"),
-        "تيك توك" to listOf("com.zhiliaoapp.musically"),
-        "ماسنجر" to listOf("com.facebook.orca"),
-        "جيميل" to listOf("com.google.android.gm"),
-        "الايميل" to listOf("com.google.android.gm"),
-        "كروم" to listOf("com.android.chrome"),
-        "المتصفح" to listOf("com.android.chrome"),
-        "الخرايط" to listOf("com.google.android.apps.maps"),
-        "الكاميرا" to listOf("com.android.camera2", "com.google.android.GoogleCamera"),
-        "المعرض" to listOf("com.google.android.apps.photos"),
-        "الصور" to listOf("com.google.android.apps.photos"),
-        "الاعدادات" to listOf("com.android.settings"),
-        "المنبه" to listOf("com.google.android.deskclock", "com.android.deskclock"),
-        "الساعه" to listOf("com.google.android.deskclock", "com.android.deskclock"),
-        "الحاسبه" to listOf("com.google.android.calculator", "com.android.calculator2"),
-        "جهات الاتصال" to listOf("com.google.android.contacts", "com.android.contacts"),
-        "الرسايل" to listOf("com.google.android.apps.messaging", "com.android.mms"),
-        "التليفون" to listOf("com.google.android.dialer", "com.android.dialer"),
-        "الملفات" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
-        "متجر بلاي" to listOf("com.android.vending"),
-        "جوجل بلاي" to listOf("com.android.vending"),
-        "تويتر" to listOf("com.twitter.android"),
-        "اكس" to listOf("com.twitter.android"),
-        "سناب شات" to listOf("com.snapchat.android"),
-        "سبوتيفاي" to listOf("com.spotify.music")
+    /** تطبيق معروف: أسماؤه المنطوقة بالعربي والإنجليزي + باكدجاته + اسمه للعرض. */
+    data class KnownApp(val aliases: List<String>, val packages: List<String>, val display: String)
+
+    private val knownApps: List<KnownApp> = listOf(
+        KnownApp(listOf("واتساب", "الواتساب", "واتس", "الواتس", "whatsapp", "whats app"),
+            listOf("com.whatsapp", "com.whatsapp.w4b"), "واتساب"),
+        KnownApp(listOf("فيسبوك", "الفيسبوك", "فيس بوك", "الفيس بوك", "فيس", "الفيس", "فايسبوك", "facebook", "face book"),
+            listOf("com.facebook.katana", "com.facebook.lite"), "فيسبوك"),
+        KnownApp(listOf("يوتيوب", "اليوتيوب", "يو تيوب", "youtube", "you tube"),
+            listOf("com.google.android.youtube"), "يوتيوب"),
+        KnownApp(listOf("تليجرام", "التليجرام", "تيليجرام", "تلجرام", "telegram"),
+            listOf("org.telegram.messenger", "org.telegram.messenger.web"), "تليجرام"),
+        KnownApp(listOf("انستجرام", "الانستجرام", "انستغرام", "انستا", "الانستا", "instagram", "insta"),
+            listOf("com.instagram.android"), "انستجرام"),
+        KnownApp(listOf("تيك توك", "تيكتوك", "التيك توك", "tiktok", "tik tok"),
+            listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"), "تيك توك"),
+        KnownApp(listOf("ماسنجر", "الماسنجر", "مسنجر", "messenger"),
+            listOf("com.facebook.orca"), "ماسنجر"),
+        KnownApp(listOf("جيميل", "الجيميل", "الايميل", "البريد", "gmail"),
+            listOf("com.google.android.gm"), "جيميل"),
+        KnownApp(listOf("كروم", "الكروم", "المتصفح", "chrome"),
+            listOf("com.android.chrome"), "كروم"),
+        KnownApp(listOf("الخرايط", "خرايط", "الخرائط", "جوجل مابس", "maps"),
+            listOf("com.google.android.apps.maps"), "الخرايط"),
+        KnownApp(listOf("الكاميرا", "كاميرا", "camera"),
+            listOf("com.oplus.camera", "com.coloros.camera", "com.android.camera2", "com.google.android.GoogleCamera"), "الكاميرا"),
+        KnownApp(listOf("المعرض", "معرض", "الصور", "الاستوديو", "photos", "gallery"),
+            listOf("com.coloros.gallery3d", "com.oplus.gallery", "com.google.android.apps.photos"), "المعرض"),
+        KnownApp(listOf("الاعدادات", "اعدادات", "settings"),
+            listOf("com.android.settings"), "الإعدادات"),
+        KnownApp(listOf("المنبه", "منبه", "الساعه", "ساعه", "clock", "alarm"),
+            listOf("com.coloros.alarmclock", "com.oplus.alarmclock", "com.google.android.deskclock", "com.android.deskclock"), "الساعة"),
+        KnownApp(listOf("الحاسبه", "حاسبه", "الاله الحاسبه", "calculator"),
+            listOf("com.coloros.calculator", "com.oplus.calculator", "com.google.android.calculator", "com.android.calculator2"), "الحاسبة"),
+        KnownApp(listOf("جهات الاتصال", "الاسماء", "contacts"),
+            listOf("com.coloros.contacts", "com.oplus.contacts", "com.google.android.contacts", "com.android.contacts"), "جهات الاتصال"),
+        KnownApp(listOf("الرسايل", "الرسائل", "رسايل", "messages", "sms"),
+            listOf("com.coloros.mms", "com.oplus.mms", "com.google.android.apps.messaging", "com.android.mms"), "الرسايل"),
+        KnownApp(listOf("التليفون", "الهاتف", "المكالمات", "phone", "dialer"),
+            listOf("com.coloros.dialer", "com.oplus.dialer", "com.google.android.dialer", "com.android.dialer"), "التليفون"),
+        KnownApp(listOf("الملفات", "مدير الملفات", "files"),
+            listOf("com.coloros.filemanager", "com.oplus.filemanager", "com.google.android.apps.nbu.files", "com.android.documentsui"), "الملفات"),
+        KnownApp(listOf("متجر بلاي", "جوجل بلاي", "المتجر", "بلاي ستور", "play store"),
+            listOf("com.android.vending"), "متجر بلاي"),
+        KnownApp(listOf("تويتر", "التويتر", "اكس", "twitter"),
+            listOf("com.twitter.android"), "تويتر"),
+        KnownApp(listOf("سناب شات", "سناب", "snapchat"),
+            listOf("com.snapchat.android"), "سناب شات"),
+        KnownApp(listOf("سبوتيفاي", "spotify"), listOf("com.spotify.music"), "سبوتيفاي"),
+        KnownApp(listOf("نتفليكس", "netflix"), listOf("com.netflix.mediaclient"), "نتفليكس"),
+        KnownApp(listOf("انستاباي", "instapay"), listOf("com.egyptianbanks.instapay"), "إنستاباي"),
+        KnownApp(listOf("ماي فودافون", "فودافون", "vodafone"), listOf("com.emeint.android.myservices"), "ماي فودافون"),
+        KnownApp(listOf("اوبر", "uber"), listOf("com.ubercab"), "أوبر"),
+        KnownApp(listOf("كريم", "careem"), listOf("com.careem.acma"), "كريم"),
+        KnownApp(listOf("طلبات", "talabat"), listOf("com.talabat"), "طلبات"),
+        KnownApp(listOf("امازون", "amazon"), listOf("com.amazon.mShop.android.shopping"), "أمازون"),
+        KnownApp(listOf("نون", "noon"), listOf("com.noon.buyerapp"), "نون"),
+        KnownApp(listOf("جوميا", "jumia"), listOf("com.jumia.android"), "جوميا")
     )
+
+    private fun stripAppName(name: String): String {
+        var n = name.trim()
+        for (p in listOf("تطبيق ", "برنامج ", "ابليكشن ", "app ")) n = n.removePrefix(p).trim()
+        return n
+    }
+
+    private fun matchKnownApp(nameNorm: String): KnownApp? {
+        val n = stripAppName(nameNorm)
+        if (n.isBlank()) return null
+        // تطابق تام الأول، وبعدين احتواء
+        for (app in knownApps) if (app.aliases.any { it == n }) return app
+        for (app in knownApps) if (app.aliases.any { a ->
+                a.length >= 4 && (n == a || n.startsWith("$a ") || n.endsWith(" $a") ||
+                    n.contains(" $a ") || (n.length >= 4 && a.contains(n)))
+            }) return app
+        return null
+    }
+
+    /**
+     * درجة فهم الأمر من غير تنفيذ — عشان نختار أحسن احتمال من نتائج
+     * التعرف الصوتي بدل أول نتيجة وخلاص.
+     */
+    fun score(rawOriginal: String): Int {
+        val t = preprocessAr(normalizeAr(rawOriginal))
+        if (t.isBlank()) return 0
+        var s = 0
+        val verbs = listOf("افتح", "شغل", "اقفل", "اطفي", "اتصل", "كلم", "ابعت", "اقرا",
+            "علي", "وطي", "دوس", "اكتب", "مرر", "ارجع", "مساعده")
+        if (verbs.any { t == it || t.startsWith("$it ") }) s += 3
+        if (matchKnownApp(t.removePrefix("افتح ").removePrefix("شغل ").trim()) != null) s += 4
+        if (listOf("الكشاف", "كشاف", "الفلاش", "فلاش", "الصوت", "الاشعارات", "البطاريه",
+                "الساعه كام", "المنبه", "المؤقت", "الواي فاي", "البلوتوث").any { t.contains(it) }) s += 3
+        if (t.contains(" وقول") || t.contains(" قول ")) s += 2
+        return s
+    }
 
     fun execute(ctx: Context, rawOriginal: String, ui: AssistantUi) {
         val raw = rawOriginal.trim()
         if (raw.isEmpty()) { ui.say("ماسمعتش أمر. قول تاني."); return }
-        val t = normalizeAr(raw)
+        val t = preprocessAr(normalizeAr(raw))
 
         // إيقاف الكلام
-        if (t in listOf("اسكت", "وقف", "كفايه", "بس", "stop")) { ui.say("حاضر."); return }
+        if (t in listOf("اسكت", "وقف", "كفايه", "بس", "stop", "اسكت خالص")) {
+            ui.stopSpeaking(); ui.say("حاضر."); return
+        }
 
         // مساعدة
         if (t.contains("مساعده") || t.contains("بتعمل ايه") || t.contains("اوامر")) {
@@ -116,7 +234,8 @@ object CommandEngine {
         }
 
         // وقت / تاريخ / بطارية
-        if (t.contains("الساعه كام") || t == "الوقت" || t.contains("كام الساعه")) {
+        if (t.contains("الساعه كام") || t == "الوقت" || t.contains("كام الساعه") ||
+            t.contains("الوقت كام") || t == "الساعه") {
             val f = SimpleDateFormat("h:mm a", Locale("ar", "EG"))
             ui.say("الساعة دلوقتي " + f.format(Date())); return
         }
@@ -124,7 +243,7 @@ object CommandEngine {
             val f = SimpleDateFormat("EEEE d MMMM yyyy", Locale("ar", "EG"))
             ui.say("النهارده " + f.format(Date())); return
         }
-        if (t.contains("البطاريه")) {
+        if (t.contains("البطاريه") || t.contains("الشحن كام") || t.contains("بطاريه")) {
             val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
             val lvl = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             ui.say(if (lvl in 0..100) "البطارية $lvl في المية." else "مش قادر أقرأ البطارية دلوقتي.")
@@ -132,19 +251,37 @@ object CommandEngine {
         }
 
         // صوت
-        if (t.contains("علي الصوت") || t.contains("زود الصوت") || t.contains("ارفع الصوت")) { volume(ctx, 2); ui.say("عليت الصوت."); return }
-        if (t.contains("وطي الصوت") || t.contains("قلل الصوت") || t.contains("نزل الصوت")) { volume(ctx, -2); ui.say("وطيت الصوت."); return }
-        if (t.contains("اعلي صوت") || t.contains("اخر الصوت")) { volumeMax(ctx); ui.say("الصوت على الآخر."); return }
-        if (t.contains("اكتم") || t.contains("كتم الصوت") || t.contains("صامت")) { volumeMute(ctx); ui.say("كتمت الصوت."); return }
+        if (t.contains("اعلي صوت") || t.contains("اخر الصوت") || t.contains("اقصي صوت") ||
+            t.contains("الصوت علي الاخر") || t.contains("الصوت على الاخر")) { volumeMax(ctx); ui.say("الصوت على الآخر."); return }
+        if (t.contains("علي الصوت") || t.contains("زود الصوت") || t.contains("ارفع الصوت") ||
+            t.contains("كبر الصوت") || t == "علي" || t.contains("الصوت عالي")) { volume(ctx, 2); ui.say("عليت الصوت."); return }
+        if (t.contains("وطي الصوت") || t.contains("قلل الصوت") || t.contains("نزل الصوت") ||
+            t.contains("صغر الصوت") || t == "وطي" || t.contains("الصوت واطي")) { volume(ctx, -2); ui.say("وطيت الصوت."); return }
+        if (t.contains("اكتم") || t.contains("كتم الصوت") || t.contains("صامت") ||
+            t.contains("اقفل الصوت") || t.contains("شيل الصوت")) { volumeMute(ctx); ui.say("كتمت الصوت."); return }
 
-        // كشاف
-        if (t.contains("الكشاف") || t.contains("الفلاش")) {
-            val on = !(t.contains("اطفي") || t.contains("اقفل") || t.contains("طفي"))
-            ui.say(setTorch(ctx, on)); return
+        // كشاف: كل صيغ النطق المحتملة، و«الكشاف» لوحدها تبدّل الحالة
+        val torchWords = listOf("الكشاف", "كشاف", "الكشف", "الفلاش", "فلاش", "اللمبه", "لمبه")
+        val lightVerb = t.startsWith("شغل") || t.startsWith("افتح") ||
+            t.startsWith("اقفل") || t.startsWith("اطفي")
+        if (torchWords.any { t.contains(it) } ||
+            (lightVerb && (t.contains("النور") || t.contains("الضوء") || t.contains("الضي")))) {
+            val off = t.contains("اطفي") || t.contains("اقفل") || t.contains("طفي") || t.contains("شيل")
+            val onWords = t.contains("شغل") || t.contains("افتح") || t.contains("ولع")
+            ui.say(
+                when {
+                    off -> setTorch(ctx, false)
+                    onWords -> setTorch(ctx, true)
+                    else -> setTorch(ctx, !TorchState.isOn)
+                }
+            )
+            return
         }
 
         // إشعارات
-        if (t.contains("اقرا الاشعارات") || t.contains("الاشعارات") && (t.contains("اقرا") || t.contains("ايه") || t.contains("اخر"))) {
+        if (t.contains("اقرا الاشعارات") || t.contains("اقرا التنبيهات") ||
+            (t.contains("الاشعارات") || t.contains("التنبيهات")) &&
+            (t.contains("اقرا") || t.contains("ايه") || t.contains("اخر") || t.contains("جديده"))) {
             ui.say(NotificationStore.summary()); return
         }
         if (t.startsWith("رد علي") || t.startsWith("رد على") || t.contains("رد علي اخر اشعار") || t.contains("رد على اخر اشعار")) {
@@ -256,12 +393,14 @@ object CommandEngine {
         }
 
         // فتح تطبيق
-        if (t.startsWith("افتح") || t.startsWith("شغل") || t.startsWith("خش علي") || t.startsWith("خش على")) {
-            val name = t.removePrefix("افتح").removePrefix("شغل").removePrefix("خش علي").removePrefix("خش على").trim()
-                .removePrefix("تطبيق ").trim()
-            if (name.isBlank()) { ui.say("افتح إيه؟ قول اسم التطبيق."); return }
+        if (t.startsWith("افتح") || t.startsWith("شغل")) {
+            val name = stripAppName(t.removePrefix("افتح").removePrefix("شغل").trim())
+            if (name.isBlank()) { ui.say("افتح إيه؟ قول اسم التطبيق، زي: افتح فيسبوك."); return }
             ui.say(openApp(ctx, name)); return
         }
+
+        // اسم تطبيق لوحده من غير فعل: «فيسبوك» / «واتساب»
+        matchKnownApp(t)?.let { ui.say(openApp(ctx, t)); return }
 
         // كاميرا مباشرة
         if (t.contains("صور") && t.contains("كاميرا")) {
@@ -272,7 +411,7 @@ object CommandEngine {
             return
         }
 
-        ui.say("مش فاهم الأمر ده لسه. قول «مساعدة» وأقولك الأوامر اللي أعرفها.")
+        ui.say("سمعتك بتقول «$raw» ومش فاهم الأمر ده. جرب تقول: افتح فيسبوك، شغل الكشاف، علي الصوت، اقرا الإشعارات، أو قول «مساعدة».")
     }
 
     private fun needAcc() = "فعّل خدمة التحكم في الشاشة الأول: من التطبيق دوس «تفعيل التحكم في الشاشة» وفعّل NOBODY AI من إعدادات إمكانية الوصول."
@@ -294,50 +433,81 @@ object CommandEngine {
     private fun setTorch(ctx: Context, on: Boolean): String {
         return try {
             val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val id = cm.cameraIdList.firstOrNull { cid ->
-                cm.getCameraCharacteristics(cid).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return "التليفون ده مفيهوش كشاف متاح."
-            cm.setTorchMode(id, on)
-            if (on) "شغلت الكشاف." else "طفيت الكشاف."
-        } catch (e: Exception) { "مش قادر أشغل الكشاف دلوقتي: ${e.message}" }
+            TorchState.ensureCallback(cm)
+            // الكاميرات اللي فيها فلاش، الخلفية الأول
+            val ids = cm.cameraIdList.filter { cid ->
+                try {
+                    cm.getCameraCharacteristics(cid)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } catch (_: Exception) { false }
+            }.sortedByDescending { cid ->
+                try {
+                    cm.getCameraCharacteristics(cid).get(CameraCharacteristics.LENS_FACING) ==
+                        CameraCharacteristics.LENS_FACING_BACK
+                } catch (_: Exception) { false }
+            }
+            if (ids.isEmpty()) return "التليفون ده مفيهوش كشاف متاح."
+            var lastError: String? = null
+            for (id in ids) {
+                try {
+                    cm.setTorchMode(id, on)
+                    TorchState.isOn = on
+                    TorchState.cameraId = id
+                    return if (on) "شغلت الكشاف." else "طفيت الكشاف."
+                } catch (e: Exception) {
+                    lastError = e.message
+                }
+            }
+            "مش قادر ${if (on) "أشغل" else "أطفي"} الكشاف دلوقتي" +
+                (if (lastError.isNullOrBlank()) "." else ": $lastError") +
+                " اتأكد إن الكاميرا مش مفتوحة في تطبيق تاني، وإنك مديني إذن الكاميرا من «الأذونات الأساسية»."
+        } catch (e: Exception) {
+            "مش قادر أوصل للكشاف: ${e.message}"
+        }
     }
 
     fun openApp(ctx: Context, nameNorm: String): String {
         val pm = ctx.packageManager
-        // 1) أسماء معروفة
-        for ((key, pkgs) in knownApps) {
-            if (nameNorm == key || nameNorm.contains(key)) {
-                for (pkg in pkgs) {
-                    val intent = pm.getLaunchIntentForPackage(pkg)
-                    if (intent != null) {
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        ctx.startActivity(intent)
-                        return "فتحت ${appLabel(ctx, pkg)}."
-                    }
-                }
-                return "تطبيق $nameNorm مش مثبت على التليفون، فمش هفتحه من المتصفح."
+        fun launch(pkg: String): Boolean {
+            val intent = pm.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return try { ctx.startActivity(intent); true } catch (_: Exception) { false }
+        }
+        fun installed(pkg: String): Boolean = try {
+            pm.getPackageInfo(pkg, 0); true
+        } catch (_: Exception) { false }
+
+        // 1) أسماء معروفة بكل صيغها
+        matchKnownApp(nameNorm)?.let { app ->
+            for (pkg in app.packages) if (launch(pkg)) return "فتحت ${app.display}."
+            return if (app.packages.any { installed(it) }) {
+                "${app.display} مثبت بس مش بيفتح، ممكن يكون معطّل من الإعدادات."
+            } else {
+                "تطبيق ${app.display} مش مثبت على التليفون، فمش هفتحه من المتصفح."
             }
         }
-        // 2) بحث في التطبيقات المثبتة بالاسم
+        // 2) بحث في التطبيقات المثبتة بالاسم، بأحسن تطابق
+        val name = stripAppName(nameNorm).removePrefix("ال")
         val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(main, 0)
-        var best: Pair<String, String>? = null // label, package
+        val apps = try { pm.queryIntentActivities(main, 0) } catch (_: Exception) { emptyList() }
+        var bestLabel: String? = null
+        var bestPkg: String? = null
+        var bestScore = 0
         for (ri in apps) {
             val label = ri.loadLabel(pm).toString()
-            val ln = normalizeAr(label)
-            if (ln == nameNorm) { best = label to ri.activityInfo.packageName; break }
-            if (best == null && (ln.contains(nameNorm) || nameNorm.contains(ln)) && ln.length > 2) {
-                best = label to ri.activityInfo.packageName
+            val ln = normalizeAr(label).removePrefix("ال")
+            val sc = when {
+                ln == name -> 100
+                ln.startsWith(name) && name.length >= 3 -> 80
+                ln.contains(name) && name.length >= 3 -> 60
+                name.contains(ln) && ln.length >= 3 -> 40
+                else -> 0
+            }
+            if (sc > bestScore) {
+                bestScore = sc; bestLabel = label; bestPkg = ri.activityInfo.packageName
             }
         }
-        if (best != null) {
-            val intent = pm.getLaunchIntentForPackage(best.second)
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                ctx.startActivity(intent)
-                return "فتحت ${best.first}."
-            }
-        }
+        if (bestPkg != null && launch(bestPkg)) return "فتحت $bestLabel."
         return "مش لاقي تطبيق اسمه «$nameNorm» مثبت على التليفون."
     }
 

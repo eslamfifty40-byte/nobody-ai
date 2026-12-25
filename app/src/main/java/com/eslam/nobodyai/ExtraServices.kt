@@ -136,10 +136,12 @@ class ContinuousVoiceService : Service(), AssistantUi {
         recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onResults(results: Bundle?) {
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (text.isNotBlank()) {
-                        CommandEngine.execute(this@ContinuousVoiceService, text, this@ContinuousVoiceService)
+                    val options = results
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.filter { it.isNotBlank() }.orEmpty()
+                    val best = options.maxByOrNull { CommandEngine.score(it) }
+                    if (!best.isNullOrBlank() && CommandEngine.score(best) > 0) {
+                        CommandEngine.execute(this@ContinuousVoiceService, best, this@ContinuousVoiceService)
                     }
                     restartSoon()
                 }
@@ -156,7 +158,11 @@ class ContinuousVoiceService : Service(), AssistantUi {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-EG")
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
         }
         try { recognizer?.startListening(intent) } catch (_: Exception) { restartSoon() }
     }
@@ -169,6 +175,8 @@ class ContinuousVoiceService : Service(), AssistantUi {
     override fun say(text: String) {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "cmd")
     }
+
+    override fun stopSpeaking() { tts?.stop() }
 
     override fun confirm(title: String, text: String, action: () -> Unit) {
         // حساس: نفتح التطبيق ونعيد تنفيذ الأمر هناك عشان التأكيد يظهر على الشاشة

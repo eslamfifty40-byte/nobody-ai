@@ -170,6 +170,8 @@ class MainActivity : ComponentActivity(), AssistantUi {
         super.onDestroy()
     }
 
+    override fun stopSpeaking() { tts?.stop() }
+
     override fun say(text: String) {
         reply = text
         status = "جاهز."
@@ -188,12 +190,22 @@ class MainActivity : ComponentActivity(), AssistantUi {
         CommandEngine.execute(this, text, this)
     }
 
+    private var listenRetries = 0
+
     fun startListening() {
+        listenRetries = 0
+        beginListening()
+    }
+
+    private fun beginListening() {
         if (continuous) {
             // وقف خدمة الخلفية مؤقتًا عشان المايك ميبقاش مستخدم مرتين
             stopService(Intent(this, ContinuousVoiceService::class.java))
             continuous = false; Prefs.setContinuous(this, false)
         }
+        // وقّف صوتي وامسح الأمر القديم، عشان المايك ميلقطش ردي ويفضل معروض
+        tts?.stop()
+        transcript = ""
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
@@ -204,48 +216,78 @@ class MainActivity : ComponentActivity(), AssistantUi {
             say("خدمة التعرف على الصوت مش متاحة على التليفون ده. اكتب الأمر في الخانة تحت.")
             return
         }
-        recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) { listening = true; status = "بسمعك… قول أمرك." }
-                override fun onBeginningOfSpeech() { status = "بسمعك…" }
-                override fun onRmsChanged(rmsdB: Float) { level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f) }
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { status = "بفهم الأمر…" }
-                override fun onError(error: Int) {
-                    listening = false; level = 0f
-                    status = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH -> "مافهمتش، قول تاني."
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ماسمعتش حاجة، دوس المايك وقول."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "إذن المايك مش مفعّل."
-                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                            "التعرف على الصوت محتاج نت على الجهاز ده (خدمة جوجل). الأوامر نفسها بتتنفذ محليًا، وتقدر تكتب الأمر."
-                        else -> "حصل خطأ في المايك ($error)، جرب تاني."
+        // نفس الـrecognizer يتعاد استخدامه؛ التدمير وإعادة الإنشاء كل مرة
+        // بيعلّق على ColorOS ويرجع ERROR_RECOGNIZER_BUSY
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) { listening = true; status = "بسمعك… قول أمرك." }
+                    override fun onBeginningOfSpeech() { status = "بسمعك…" }
+                    override fun onRmsChanged(rmsdB: Float) { level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f) }
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() { status = "بفهم الأمر…" }
+                    override fun onError(error: Int) {
+                        listening = false; level = 0f
+                        val retryable = error == SpeechRecognizer.ERROR_NO_MATCH ||
+                            error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                            error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                            error == SpeechRecognizer.ERROR_CLIENT
+                        if (retryable && listenRetries < 1) {
+                            listenRetries++
+                            status = "ماسمعتش كويس، قول تاني… بسمعك."
+                            handler.postDelayed({ if (!listening) beginListening() }, 600)
+                            return
+                        }
+                        transcript = ""
+                        status = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH -> "مافهمتش، دوس المايك وقول تاني."
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ماسمعتش حاجة، دوس المايك وقول."
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "إذن المايك مش مفعّل."
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                                "التعرف على الصوت محتاج نت على الجهاز ده (خدمة جوجل). الأوامر نفسها بتتنفذ محليًا، وتقدر تكتب الأمر."
+                            else -> "حصل خطأ في المايك ($error)، جرب تاني."
+                        }
                     }
-                }
-                override fun onResults(results: Bundle?) {
-                    listening = false; level = 0f
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (text.isNotBlank()) runCommand(text) else status = "ماسمعتش أمر واضح."
-                }
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (text.isNotBlank()) transcript = text
-                }
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
+                    override fun onResults(results: Bundle?) {
+                        listening = false; level = 0f
+                        val options = results
+                            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.filter { it.isNotBlank() }.orEmpty()
+                        if (options.isEmpty()) {
+                            transcript = ""; status = "ماسمعتش أمر واضح، دوس المايك وقول تاني."
+                            return
+                        }
+                        // أحسن احتمال مفهوم كأمر، مش أول نتيجة وخلاص
+                        val best = options.maxByOrNull { CommandEngine.score(it) } ?: options.first()
+                        runCommand(best)
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull().orEmpty()
+                        if (text.isNotBlank()) transcript = text
+                    }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+            }
         }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG")
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ar-EG")
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // متقطعش الكلام بدري
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
         }
         try {
+            recognizer?.cancel()
             listening = true
+            status = "بسمعك… قول أمرك."
             recognizer?.startListening(intent)
         } catch (e: Exception) {
             listening = false
@@ -254,7 +296,7 @@ class MainActivity : ComponentActivity(), AssistantUi {
     }
 
     fun stopListening() {
-        recognizer?.stopListening()
+        recognizer?.cancel()
         listening = false; level = 0f; status = "وقفت الاستماع."
     }
 
@@ -500,8 +542,8 @@ class MainActivity : ComponentActivity(), AssistantUi {
             Text("أمثلة سريعة (دوس عليها)", color = NeonGreen, fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.height(6.dp))
             val examples = listOf(
-                "افتح واتساب", "اقرا الإشعارات", "علي الصوت", "شغل الكشاف",
-                "الساعة كام", "البطارية كام", "مساعدة"
+                "افتح واتساب", "افتح فيسبوك", "اقرا الإشعارات", "علي الصوت",
+                "شغل الكشاف", "اقفل الكشاف", "الساعة كام", "البطارية كام", "مساعدة"
             )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 examples.chunked(3).forEach { rowItems ->
@@ -528,23 +570,42 @@ class MainActivity : ComponentActivity(), AssistantUi {
                 val overlayOn = Settings.canDrawOverlays(ctx)
                 val micOn = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
+                fun has(p: String) = ContextCompat.checkSelfPermission(ctx, p) ==
+                    PackageManager.PERMISSION_GRANTED
                 SectionCard("التفعيل والأذونات") {
                     StatusLine("المايك", micOn)
+                    StatusLine("جهات الاتصال", has(Manifest.permission.READ_CONTACTS))
+                    StatusLine("المكالمات", has(Manifest.permission.CALL_PHONE))
+                    StatusLine("الرسايل SMS", has(Manifest.permission.SEND_SMS))
+                    StatusLine("الكاميرا (للكشاف)", has(Manifest.permission.CAMERA))
                     StatusLine("قراءة الإشعارات", notifOn)
                     StatusLine("التحكم في الشاشة", accOn)
                     StatusLine("الزر العائم", overlayOn)
                     Spacer(Modifier.height(8.dp))
-                    NeonButton("1) الأذونات الأساسية (مايك + جهات اتصال + مكالمات + SMS)") {
+                    NeonButton("1) الأذونات الأساسية (مايك + جهات اتصال + مكالمات + SMS + كاميرا للكشاف)") {
                         permLauncher.launch(
                             arrayOf(
                                 Manifest.permission.RECORD_AUDIO,
                                 Manifest.permission.READ_CONTACTS,
                                 Manifest.permission.CALL_PHONE,
                                 Manifest.permission.SEND_SMS,
+                                Manifest.permission.CAMERA,
                                 Manifest.permission.POST_NOTIFICATIONS
                             )
                         )
                     }
+                    NeonButton("إعدادات التطبيق (لو إذن اترفض قبل كده)") {
+                        ctx.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${ctx.packageName}")
+                            )
+                        )
+                    }
+                    Text(
+                        "على أوبو/ColorOS: لو إذن مش راضي يتفعّل، من إعدادات التطبيق دي ادخل «الأذونات» وفعّل الكل، واسمح بـ«التشغيل في الخلفية» عشان الزر العائم والاستماع المستمر ميقفوش.",
+                        color = NeonCyan, fontSize = 13.sp
+                    )
                     NeonButton("2) تفعيل قراءة الإشعارات") {
                         ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                     }
