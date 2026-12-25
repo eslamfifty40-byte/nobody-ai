@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NOBODY AI</string>
+    <string name="accessibility_desc">يخلي NOBODY AI يدوس ويكتب ويمرر على الشاشة بأمرك الصوتي بس. مش بيجمع كلمات سر.</string>
+    <string name="notification_desc">يقرأ الإشعارات اللي تسمح بيها عشان يقراها لك ويرد عليها بأمرك.</string>
+</resources>
